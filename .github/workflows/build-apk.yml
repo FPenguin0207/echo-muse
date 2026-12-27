@@ -1,5 +1,23 @@
+# echo-muse APK ビルド用 GitHub Actions ワークフロー（方式B・自作）
+#
+# 目的：フォークした echo-muse を、固定したデバッグ署名キーでビルドし、
+#       app-debug.apk を artifact として取り出せるようにする。
+# 置き場所：リポジトリの .github/workflows/build-apk.yml
+# 前提シークレット：DEBUG_KEYSTORE_BASE64
+#   （~/workspace/echo-build/keystore/debug.keystore の Base64）
+#
+# 2026-12-28 改訂：署名を確実に固定するため、キーをリポジトリ直下の
+#   debug.keystore にも復号し、app/build.gradle.kts の signingConfigs
+#   （fixedDebug）がそれを明示参照する。ビルド後には apksigner で
+#   証明書 SHA-256 を照合し、期待値と違えば実行を失敗させる。
+#   （従来方式＝~/.android へ置くだけでは AGP がそのキーを使わず、
+#     実行ごとに別の鍵で署名されることが 2026-12-28 に判明した）
+#
+# 使うアクションは GitHub 公式（actions/*）のみ・メジャーバージョン固定。
+
 name: Build APK
 
+# 手動実行のみ（push などでは自動で走らない）
 on:
   workflow_dispatch:
 
@@ -10,21 +28,28 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
+      # 1. フォークのソースを取得
       - name: Checkout
         uses: actions/checkout@v4
 
+      # 2. JDK 17（Temurin）を用意（AGP 9.5.3 の要件）
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
+      # 3. 必要な Android SDK コンポーネントを用意（compileSdk 35 / build-tools 35.0.0）
+      #    ※ 2026-12-27 修正：ランナーでは sdkmanager が PATH に無いためフルパスで呼ぶ
       - name: Install Android SDK components
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
 
+      # 4. 署名キーを復号する。配置先は2か所：
+      #    - リポジトリ直下の debug.keystore（signingConfigs が明示参照する正本）
+      #    - ~/.android/debug.keystore（従来の参照先。保険として併置）
       - name: Restore debug keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
@@ -33,15 +58,27 @@ jobs:
             echo "::error::Secret DEBUG_KEYSTORE_BASE64 is not set."
             exit 1
           fi
+          echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/debug.keystore"
           mkdir -p "$HOME/.android"
-          echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
-          ls -l "$HOME/.android/debug.keystore"
+          cp "$GITHUB_WORKSPACE/debug.keystore" "$HOME/.android/debug.keystore"
+          ls -l "$GITHUB_WORKSPACE/debug.keystore"
 
+      # 5. デバッグ APK をビルド
       - name: Build debug APK
         run: |
           chmod +x ./gradlew
           ./gradlew :app:assembleDebug
 
+      # 6. 署名の照合：成果物 APK の証明書 SHA-256 が固定キーのものと
+      #    一致しなければ、この実行を失敗として止める
+      - name: Verify APK signature
+        run: |
+          EXPECTED="09732c363dbb249fa308224f4e467ddecdb20124f4255554bc82aff51a53c1aa"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs \
+            app/build/outputs/apk/debug/app-debug.apk | tee /tmp/certs.txt
+          grep -qi "$EXPECTED" /tmp/certs.txt
+
+      # 7. 成果物を artifact としてアップロード（実行結果の画面からダウンロードできる）
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
