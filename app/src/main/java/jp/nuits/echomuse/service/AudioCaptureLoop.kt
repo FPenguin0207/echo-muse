@@ -101,6 +101,10 @@ internal class AudioCaptureLoop(
                             val readTotal = pcmBytes.size / 2
                             ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
                                 .asShortBuffer().get(frameShorts, 0, readTotal)
+                                for (i in 0 until readTotal) {
+                                    frameShorts[i] = (frameShorts[i] * 4)
+                                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                                }
                             woke = detector.feed24k(frameShorts, readTotal)
                         }
 
